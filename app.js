@@ -106,23 +106,60 @@
   function isSheetConfigured() {
     return /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec\/?$/.test(SHEET_URL);
   }
-  function sendToGoogleSheet(data) {
+  function sheetBody(data) {
     var body = new URLSearchParams();
     Object.keys(data).forEach(function (k) {
       if (data[k] !== undefined && data[k] !== null) body.append(k, String(data[k]));
     });
+    return body;
+  }
+  function timedFetch(url, opts) {
     var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 20000);
-    return fetch(SHEET_URL, { method: 'POST', mode: 'no-cors', body: body, signal: ctrl ? ctrl.signal : undefined })
+    if (ctrl) opts.signal = ctrl.signal;
+    return fetch(url, opts)
       .then(function (r) { clearTimeout(timer); return r; }, function (e) { clearTimeout(timer); throw e; });
+  }
+  // يرسل الطلب ويقرأ رد السكريبت (مثلاً: طلب مكرر). إذا تعذّرت قراءة الرد، يعيد الإرسال
+  // بطريقة no-cors — والسكريبت يرفض النسخة الثانية تلقائياً لأنها بنفس رقم الهاتف.
+  function sendToGoogleSheet(data) {
+    return timedFetch(SHEET_URL, { method: 'POST', body: sheetBody(data) })
+      .then(function (r) { return r.json().catch(function () { return {}; }); })
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') throw err;
+        return timedFetch(SHEET_URL, { method: 'POST', mode: 'no-cors', body: sheetBody(data) })
+          .then(function () { return {}; });
+      });
   }
   function isOrderDestinationReady() { return isSheetConfigured() || isFormConfigured(); }
   // يرسل الطلب إلى Google Sheets و/أو Google Form حسب ما هو مربوط في config.js
+  // النتيجة: رد السكريبت إن وُجد ({ok, duplicate, waitMinutes}) أو {} إذا لم يكن الرد مقروءاً
   function sendOrder(data) {
-    var jobs = [];
-    if (isSheetConfigured()) jobs.push(sendToGoogleSheet(data));
-    if (isFormConfigured()) jobs.push(sendToGoogleForm(data));
-    return Promise.all(jobs);
+    var sheetJob = isSheetConfigured() ? sendToGoogleSheet(data) : Promise.resolve({});
+    var formJob = isFormConfigured() ? sendToGoogleForm(data) : Promise.resolve();
+    return Promise.all([sheetJob, formJob]).then(function (res) { return res[0] || {}; });
+  }
+
+  /* ---------------- منع تكرار الطلب (نفس الجهاز / نفس الهاتف) ---------------- */
+  var COOLDOWN_MIN = C.ORDER_COOLDOWN_MINUTES === 0 ? 0 : (+C.ORDER_COOLDOWN_MINUTES || 20);
+  var LAST_ORDER_KEY = 'ar_last_order';
+  function readLastOrder() {
+    try { return JSON.parse(localStorage.getItem(LAST_ORDER_KEY) || 'null'); } catch (e) { return null; }
+  }
+  function saveLastOrder(order) {
+    try { localStorage.setItem(LAST_ORDER_KEY, JSON.stringify({ t: Date.now(), id: order.orderId, phone: order.phone })); } catch (e) { /* ignore */ }
+  }
+  // يرجع عدد الدقائق المتبقية إذا كان آخر طلب من هذا الجهاز حديثاً، وإلا 0
+  function cooldownLeft() {
+    if (!COOLDOWN_MIN) return 0;
+    var last = readLastOrder();
+    if (!last || !last.t) return 0;
+    var left = COOLDOWN_MIN - (Date.now() - last.t) / 60000;
+    return left > 0 ? Math.ceil(left) : 0;
+  }
+  function duplicateMsg(minutes, orderId) {
+    return '⏳ لقد استلمنا طلبك' + (orderId ? ' (رقم ' + orderId + ')' : '') + ' قبل قليل، وسنتصل بك قريباً لتأكيده. ' +
+      'يمكنك إرسال طلب جديد بعد ' + minutes + ' دقيقة.';
   }
 
   /* ---------------- Meta cookies (لـ Conversions API) ---------------- */
@@ -368,6 +405,13 @@
       return;
     }
 
+    var waitLeft = cooldownLeft();
+    if (waitLeft) {
+      var lastOrder = readLastOrder() || {};
+      showMsg(duplicateMsg(waitLeft, lastOrder.id));
+      return;
+    }
+
     var p = state.product, qty = state.qty, code = els.wilaya.value;
     var ship = shippingFor(code, state.delivery, qty);
     if (ship === null || ship === undefined) {
@@ -400,7 +444,13 @@
     submitting = true;
     setLoading(true);
     sendOrder(order)
-      .then(function () {
+      .then(function (res) {
+        if (res && res.duplicate) {
+          // السكريبت رفض الطلب: نفس رقم الهاتف طلب قبل أقل من 20 دقيقة (لا يُحسب كشراء)
+          showMsg(duplicateMsg(res.waitMinutes || COOLDOWN_MIN, res.orderId));
+          return;
+        }
+        saveLastOrder(order);
         track(C.PIXEL_ORDER_EVENT || 'Purchase', {
           value: order.total,
           currency: CURRENCY,
