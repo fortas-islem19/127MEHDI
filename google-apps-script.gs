@@ -23,6 +23,10 @@ const META_PIXEL_ID = '1192691266667753';
 const META_API_VERSION = 'v23.0';
 const META_CURRENCY = 'DZD';
 
+// منع تكرار الطلب: نفس رقم الهاتف لا يستطيع إرسال طلب جديد قبل هذه المدة (بالدقائق). 0 = معطّل
+// (ضع نفس الرقم في ORDER_COOLDOWN_MINUTES داخل config.js)
+const COOLDOWN_MINUTES = 20;
+
 // [عنوان العمود في الجدول, اسم الحقل القادم من الصفحة]
 const COLUMNS = [
   ['التاريخ', null],
@@ -48,6 +52,16 @@ function doPost(e) {
   lock.waitLock(10000); // يمنع تداخل طلبين في نفس اللحظة
   try {
     const sheet = getSheet_();
+    // نفس رقم الهاتف طلب قبل أقل من COOLDOWN_MINUTES؟ ← نرفض الطلب ولا نحفظه ولا نرسله إلى Meta
+    if (!/^TEST/i.test(String(p.orderId || ''))) {
+      const recent = findRecentOrder_(sheet, p.phone);
+      if (recent) {
+        return json_({
+          ok: false, duplicate: true, orderId: recent.orderId,
+          waitMinutes: Math.max(1, Math.ceil(COOLDOWN_MINUTES - recent.ageMinutes))
+        });
+      }
+    }
     const row = COLUMNS.map(function (col) {
       const title = col[0], key = col[1];
       if (title === 'التاريخ') return new Date();
@@ -162,6 +176,32 @@ function sha256_(s) {
 
 function getProp_(k) {
   return PropertiesService.getScriptProperties().getProperty(k) || '';
+}
+
+/* ---------------- منع تكرار الطلب ---------------- */
+
+// يبحث في آخر 500 طلب عن نفس رقم الهاتف خلال آخر COOLDOWN_MINUTES دقيقة
+function findRecentOrder_(sheet, phone) {
+  const key = String(phone || '').replace(/\D/g, '').slice(-9); // آخر 9 أرقام: 0555… و 213555… متطابقان
+  if (!COOLDOWN_MINUTES || key.length < 9) return null;
+  const last = sheet.getLastRow();
+  if (last < 2) return null;
+  const headers = COLUMNS.map(function (c) { return c[0]; });
+  const dateCol = headers.indexOf('التاريخ'), idCol = headers.indexOf('رقم الطلب'), phoneCol = headers.indexOf('الهاتف');
+  const n = Math.min(500, last - 1);
+  const values = sheet.getRange(last - n + 1, 1, n, headers.length).getValues();
+  const now = Date.now();
+  for (let i = values.length - 1; i >= 0; i--) {
+    const d = values[i][dateCol];
+    const t = d instanceof Date ? d.getTime() : new Date(d).getTime();
+    if (!t) continue;
+    const ageMinutes = (now - t) / 60000;
+    if (ageMinutes < 0 || ageMinutes >= COOLDOWN_MINUTES) continue;
+    if (String(values[i][phoneCol]).replace(/\D/g, '').slice(-9) === key) {
+      return { ageMinutes: ageMinutes, orderId: String(values[i][idCol] || '') };
+    }
+  }
+  return null;
 }
 
 /* ---------------- أدوات داخلية ---------------- */
